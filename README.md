@@ -1,10 +1,27 @@
-# TileSift
+<p align="center">
+  <img src="docs/images/tilesift-icon.png" width="128" height="128" alt="">
+</p>
 
-TileSift is a local macOS app for measuring disk usage and reviewing individual files and folders for cleanup. It starts with a read-only scan of the startup Data volume after first-run setup.
+<h1 align="center">TileSift</h1>
 
-## Run
+<p align="center">See what’s taking up space on your Mac and review files and folders for cleanup.</p>
 
-Open `build/TileSift.app` in Finder. To rebuild on macOS 14 or later with the Xcode Command Line Tools installed:
+<p align="center">
+  <a href="https://github.com/jasondaemon/TileSift/releases/download/v1.0/TileSift-v1.0-macOS-universal.zip"><strong>Download TileSift v1.0</strong></a><br>
+  macOS 14 or later · Apple Silicon and Intel
+</p>
+
+![TileSift’s storage map showing nested folders sized by disk usage, free space in green, and cleanup suggestions in the sidebar](docs/images/tilesift-map.png)
+
+## Get started
+
+Download and unzip TileSift, then move it to Applications and open it. If macOS blocks the first launch, follow the instructions in the [v1.0 release notes](https://github.com/jasondaemon/TileSift/releases/tag/v1.0).
+
+After first-run setup, TileSift starts a read-only scan of the startup Data volume.
+
+## Build from source
+
+On macOS 14 or later with the Xcode Command Line Tools installed, run:
 
 ```sh
 ./build.sh

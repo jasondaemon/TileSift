@@ -1,6 +1,6 @@
 import Foundation
 
-enum ReviewKind: String {
+enum ReviewKind: String, Codable, Sendable {
     case downloads = "Downloads"
     case cache = "Cache data"
     case logs = "Log files"
@@ -35,7 +35,7 @@ enum ReviewKind: String {
     }
 }
 
-struct ReviewFolder: Identifiable {
+struct ReviewFolder: Identifiable, Codable, Sendable {
     let path: String
     let bytes: Int64
     let kind: ReviewKind

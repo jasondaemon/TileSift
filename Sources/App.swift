@@ -1,13 +1,23 @@
 import AppKit
+import Carbon
+import Darwin
 import SwiftUI
 
 struct TileSiftApp: App {
+    @NSApplicationDelegateAdaptor(TileSiftAppDelegate.self) private var delegate
+
     var body: some Scene {
         WindowGroup("TileSift") {
             DriveView()
                 .frame(minWidth: 880, minHeight: 580)
         }
         .defaultSize(width: 1080, height: 730)
+    }
+}
+
+private final class TileSiftAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillTerminate(_ notification: Notification) {
+        ScanArchive.shared.flush()
     }
 }
 
@@ -31,18 +41,36 @@ private enum CleanupConfirmation {
 
 @MainActor
 private enum DiskAccessSetup {
-    private static let preference = "reviewedFullDiskAccessSetup"
-
-    static var wasReviewed: Bool { UserDefaults.standard.bool(forKey: preference) }
-
-    static func markReviewed() {
-        UserDefaults.standard.set(true, forKey: preference)
+    enum Pane: String {
+        case fullDiskAccess = "Privacy_AllFiles"
+        case filesAndFolders = "Privacy_FilesAndFolders"
     }
 
-    static func openSettings() {
+    static func canReadProtectedFolders() -> Bool {
+        // macOS does not expose a Full Disk Access status API. Probe access
+        // to local protected directories without opening any files inside.
+        let library = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library")
+        var checked = false
+        for name in ["Mail", "Safari"] {
+            let path = library.appendingPathComponent(name).path
+            guard let directory = opendir(path) else {
+                if errno == ENOENT || errno == ENOTDIR { continue }
+                return false
+            }
+            errno = 0
+            let entry = readdir(directory)
+            let canList = entry != nil || errno == 0
+            closedir(directory)
+            guard canList else { return false }
+            checked = true
+        }
+        return checked
+    }
+
+    static func openSettings(_ pane: Pane = .fullDiskAccess) {
         let workspace = NSWorkspace.shared
-        if let pane = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"),
-           workspace.open(pane) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane.rawValue)"),
+           workspace.open(url) {
             return
         }
         if let settings = workspace.urlForApplication(withBundleIdentifier: "com.apple.systempreferences") {
@@ -53,9 +81,11 @@ private enum DiskAccessSetup {
 
 @MainActor
 private final class DriveModel: ObservableObject {
-    @Published var showDiskAccessSetup = !DiskAccessSetup.wasReviewed
+    @Published var showDiskAccessSetup = !DiskAccessSetup.canReadProtectedFolders()
     @Published var tab = "Map"
     @Published var search = ""
+    @Published var groupedItems: TreemapGroup?
+    @Published var showScanDetails = false
     @Published var selection: String?
     @Published var confirmation: CleanupConfirmation?
     @Published var root = StorageScanner.dataVolume
@@ -64,7 +94,8 @@ private final class DriveModel: ObservableObject {
     @Published private(set) var reviewScope = StorageScanner.dataVolume
     @Published var space: VolumeSpace?
     @Published private(set) var estimate: Int64?
-    @Published private(set) var lastScanUpdate = Date()
+    @Published private(set) var savedScanDate: Date?
+    let progress = ScanProgress()
     @Published private(set) var partial = false
     @Published private(set) var running = false
     @Published private(set) var backgroundCount = 0
@@ -72,17 +103,29 @@ private final class DriveModel: ObservableObject {
     @Published var moved: String?
     @Published var lastTrashed: TrashedItem?
     @Published var moving = false
+    private struct ScanOutput {
+        let result: ScanResult
+        let identity: FileIdentity
+        let space: VolumeSpace?
+    }
+
     private struct ActiveScan {
         let path: String
         let id: UUID
-        let task: Task<ScanResult, Error>
+        let task: Task<ScanOutput, Error>
         let estimate: Int64?
+        var identity: FileIdentity?
+        var baseline: SavedScan?
         var snapshot: ScanResult?
+        var visited = 0
+        var bytes: Int64 = 0
         var updated = Date()
     }
 
     private var activeScans: [ActiveScan] = []
-    private var recentScans: [(path: String, result: ScanResult)] = []
+    private let archive = ScanArchive.shared
+    private var refreshedPaths = Set<String>()
+    private var volumeByPath: [String: VolumeSpace] = [:]
 
     func scan(_ path: String, reuse: Bool = false, reviewFromHere: Bool = false) {
         guard !moving else { return }
@@ -90,58 +133,90 @@ private final class DriveModel: ObservableObject {
             reviewScope = path
             review = []
         }
+        let previous = root
         root = path
-        space = VolumeSpace(path)
+        if let known = volumeByPath[path] {
+            space = known
+        } else if !ScanCleanupChange.contains(previous, path) && !ScanCleanupChange.contains(path, previous) {
+            space = nil
+        }
         selection = nil
         message = nil
 
         if reuse, let active = activeScans.first(where: { $0.path == path }) {
-            result = active.snapshot
-            lastScanUpdate = active.updated
+            result = active.baseline?.result ?? active.snapshot
+            savedScanDate = active.baseline?.date
+            progress.update(active.bytes, at: active.updated)
             estimate = active.estimate
             partial = true
             updateScanStatus()
             return
         }
-        if reuse, let cached = recentScans.last(where: { $0.path == path }) {
+        let saved = archive.snapshot(for: path)
+        if reuse, refreshedPaths.contains(path), let cached = saved {
             estimate = cached.result.bytes
             apply(cached.result, for: path)
             updateScanStatus()
             return
         }
 
-        let parent = URL(fileURLWithPath: path).deletingLastPathComponent().path
-        estimate = recentScans.last { $0.path == path }?.result.bytes
-            ?? recentScans.last { $0.path == parent }?.result.folders.first { $0.path == path }?.bytes
+        let baseline = saved ?? archive.preview(for: path)
+        estimate = baseline?.result.bytes
         cancelScan(for: path)
-        recentScans.removeAll { $0.path == path }
         // Keep the wider review scan available as the user drills into folders.
-        if activeScans.count >= 3 {
+        if activeScans.count >= 2 {
             let candidate = activeScans.first { $0.path != reviewScope } ?? activeScans[0]
             cancelScan(for: candidate.path)
         }
-        result = nil
-        lastScanUpdate = Date()
+        result = baseline?.result
+        savedScanDate = baseline?.date
+        progress.update(0)
+        if path == reviewScope, let baseline { review = baseline.result.review }
         partial = true
         let id = UUID()
-        let task = Task.detached(priority: .userInitiated) { [weak self] in
-            try StorageScanner.scan(path) { snapshot in
-                Task { @MainActor [weak self] in self?.publish(snapshot, for: path, id: id) }
+        let hasPreview = baseline != nil
+        let task = Task.detached(priority: hasPreview ? .utility : .userInitiated) { [weak self] in
+            if hasPreview { try await Task.sleep(for: .milliseconds(180)) }
+            try Task.checkCancellation()
+            guard let identity = FileIdentity.at(path) else { throw CocoaError(.fileReadNoSuchFile) }
+            let space = VolumeSpace(path)
+            await self?.receiveMetadata(identity: identity, space: space, for: path, id: id)
+            let output: ScanResult
+            if hasPreview {
+                output = try StorageScanner.scan(path, summaryProgress: { bytes, visited in
+                    Task { @MainActor [weak self] in
+                        self?.publish(bytes: bytes, visited: visited, snapshot: nil, for: path, id: id)
+                    }
+                })
+            } else {
+                output = try StorageScanner.scan(path, progress: { snapshot in
+                    Task { @MainActor [weak self] in
+                        self?.publish(bytes: snapshot.bytes, visited: snapshot.visited, snapshot: snapshot, for: path, id: id)
+                    }
+                })
             }
+            guard FileIdentity.at(path) == identity else {
+                throw CocoaError(.fileReadNoSuchFile, userInfo: [
+                    NSLocalizedDescriptionKey: "The folder changed during the scan. Scan it again to refresh the map."
+                ])
+            }
+            return ScanOutput(result: output, identity: identity, space: VolumeSpace(path))
         }
-        activeScans.append(ActiveScan(path: path, id: id, task: task, estimate: estimate))
+        activeScans.append(ActiveScan(path: path, id: id, task: task, estimate: estimate,
+                                      identity: baseline?.identity, baseline: baseline))
         updateScanStatus()
-        Task {
+        Task(priority: hasPreview ? .utility : .userInitiated) {
             let outcome = await task.result
             guard activeScans.contains(where: { $0.id == id }) else { return }
             activeScans.removeAll { $0.id == id }
             updateScanStatus()
             switch outcome {
             case .success(let output):
-                recentScans.append((path, output))
-                if recentScans.count > 12 { recentScans.removeFirst() }
-                apply(output, for: path)
-                if root == path { space = VolumeSpace(path) }
+                archive.save(output.result, for: path, identity: output.identity)
+                refreshedPaths.insert(path)
+                volumeByPath[path] = output.space
+                apply(output.result, for: path)
+                if root == path { space = output.space }
             case .failure(let error):
                 if root == path {
                     partial = result != nil
@@ -151,22 +226,43 @@ private final class DriveModel: ObservableObject {
         }
     }
 
-    private func publish(_ snapshot: ScanResult, for path: String, id: UUID) {
+    private func receiveMetadata(identity: FileIdentity, space: VolumeSpace?, for path: String, id: UUID) {
+        guard let index = activeScans.firstIndex(where: { $0.id == id }) else { return }
+        activeScans[index].identity = identity
+        if let baseline = activeScans[index].baseline, baseline.identity != identity {
+            activeScans[index].baseline = nil
+            refreshedPaths.remove(path)
+            archive.discardSnapshot(for: path)
+            if path == root {
+                result = nil
+                savedScanDate = nil
+            }
+            if path == reviewScope { review = [] }
+        }
+        volumeByPath[path] = space
+        if path == root { self.space = space }
+    }
+
+    private func publish(bytes: Int64, visited: Int, snapshot: ScanResult?, for path: String, id: UUID) {
         guard let index = activeScans.firstIndex(where: { $0.id == id }),
-              snapshot.visited > (activeScans[index].snapshot?.visited ?? 0) else { return }
+              visited > activeScans[index].visited else { return }
         let updated = Date()
+        activeScans[index].visited = visited
+        activeScans[index].bytes = bytes
         activeScans[index].snapshot = snapshot
         activeScans[index].updated = updated
         if path == root {
-            lastScanUpdate = updated
-            result = snapshot
+            progress.update(bytes, at: updated)
+            if let snapshot { result = snapshot }
         }
-        if path == reviewScope { review = snapshot.review }
+        if path == reviewScope, let snapshot { review = snapshot.review }
     }
 
     private func apply(_ output: ScanResult, for path: String) {
         if path == root {
             result = output
+            savedScanDate = nil
+            progress.update(output.bytes)
             partial = false
         }
         if path == reviewScope { review = output.review }
@@ -182,10 +278,38 @@ private final class DriveModel: ObservableObject {
         activeScans.remove(at: index).task.cancel()
     }
 
-    private func invalidateReview(at path: String) {
-        let path = Cleanup.userPath(path)
-        review.removeAll { candidate in
-            candidate.path == path || candidate.path.hasPrefix(path + "/") || path.hasPrefix(candidate.path + "/")
+    func refreshAfterCleanup(_ change: ScanCleanupChange) {
+        // A walk already in progress may have counted the item before it
+        // moved. Discard affected walks so they cannot overwrite the update.
+        let affected = activeScans.filter { change.affects($0.path, device: $0.identity?.device) }
+        for scan in affected { cancelScan(for: scan.path) }
+        updateScanStatus()
+
+        if change.removesRoot(root) {
+            scan(URL(fileURLWithPath: change.oldPath).deletingLastPathComponent().path, reuse: true)
+            return
+        }
+        if change.affects(root, device: FileIdentity.at(root)?.device) {
+            if let saved = archive.snapshot(for: root) {
+                result = saved.result
+                if partial { savedScanDate = saved.date }
+                partial = false
+                refreshedPaths.insert(root)
+            } else {
+                result?.apply(change, at: root)
+            }
+            progress.update(result?.bytes ?? 0)
+            if let selection, ScanCleanupChange.contains(change.oldPath, selection) { self.selection = nil }
+        }
+        space = VolumeSpace(root)
+        if let saved = archive.snapshot(for: reviewScope) {
+            review = saved.result.review
+        } else if change.affects(reviewScope, device: FileIdentity.at(reviewScope)?.device) {
+            review.removeAll { folder in
+                ScanCleanupChange.contains(folder.path, change.oldPath)
+                    || ScanCleanupChange.contains(change.oldPath, folder.path)
+                    || change.destination.map { ScanCleanupChange.contains(folder.path, $0.path) } == true
+            }
         }
     }
 
@@ -207,12 +331,8 @@ private final class DriveModel: ObservableObject {
             do {
                 lastTrashed = try await Task.detached(priority: .userInitiated) { try Cleanup.trash(item) }.value
                 moving = false
-                stopAll()
-                recentScans.removeAll()
-                invalidateReview(at: item.path)
-                invalidateReview(at: StorageScanner.home + "/.Trash")
                 moved = "Moved “\(item.name)” to Trash."
-                scan(root)
+                archive.apply(ScanCleanupChange(oldPath: item.path, destination: lastTrashed?.url, item: item))
             } catch {
                 moving = false
                 message = error.localizedDescription
@@ -227,17 +347,9 @@ private final class DriveModel: ObservableObject {
             do {
                 try await Task.detached(priority: .userInitiated) { try Cleanup.deleteFromTrash(item) }.value
                 lastTrashed = nil
-                let wasScanning = running
-                stopAll()
-                recentScans.removeAll()
-                invalidateReview(at: item.url.path)
                 moved = "Permanently deleted “\(item.original.name)”."
                 moving = false
-                if wasScanning || root == StorageScanner.home + "/.Trash" {
-                    scan(root)
-                } else {
-                    space = VolumeSpace(root)
-                }
+                archive.apply(ScanCleanupChange(oldPath: item.url.path, destination: nil, item: item.original))
             } catch {
                 moving = false
                 message = error.localizedDescription
@@ -260,8 +372,12 @@ private struct DriveView: View {
     private var items: [StorageItem] {
         guard let result = model.result else { return [] }
         let all = model.tab == "Largest" ? result.largest : result.folders
-        guard !model.search.isEmpty else { return all }
-        return all.filter { $0.path.localizedStandardContains(model.search) }
+        let excluded = model.tab == "Folders" ? model.groupedItems?.displayedPaths : nil
+        guard !model.search.isEmpty || excluded != nil else { return all }
+        return all.filter { item in
+            excluded?.contains(item.path) != true
+                && (model.search.isEmpty || item.path.localizedStandardContains(model.search))
+        }
     }
 
     private var selected: StorageItem? {
@@ -292,6 +408,11 @@ private struct DriveView: View {
                 driveContent
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if model.showDiskAccessSetup, DiskAccessSetup.canReadProtectedFolders() {
+                model.showDiskAccessSetup = false
+            }
+        }
     }
 
     private var diskAccessSetup: some View {
@@ -300,27 +421,29 @@ private struct DriveView: View {
                 .font(.system(size: 42))
                 .foregroundStyle(Color.accentColor)
                 .accessibilityHidden(true)
-            Text("Scan more of your Mac").font(.largeTitle.weight(.semibold))
-            Text("Full Disk Access lets TileSift measure protected folders during a scan. TileSift processes scan results on your Mac.")
+            Text("Set up disk access").font(.largeTitle.weight(.semibold))
+            Text("TileSift couldn’t verify access to protected folders. Enable Full Disk Access for the broadest scan, or choose individual permissions under Files & Folders.")
                 .font(.body)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("In System Settings, go to Privacy & Security → Full Disk Access and add or enable TileSift. If macOS asks you to quit the app, reopen it to start scanning.")
+            Text("In System Settings, add or enable TileSift.app under Privacy & Security. If macOS offers Quit & Reopen, choose it to apply the change.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 12) {
-                Button("Open System Settings", systemImage: "arrow.up.right.square") {
-                    DiskAccessSetup.markReviewed()
+                Button("Open Full Disk Access", systemImage: "arrow.up.right.square") {
                     DiskAccessSetup.openSettings()
                 }
                 .buttonStyle(.borderedProminent)
-                Button("Continue to Scan") {
-                    DiskAccessSetup.markReviewed()
+                Button("Continue with Current Access") {
                     model.showDiskAccessSetup = false
                 }
             }
             .controlSize(.large)
+            Button("Open Files & Folders") {
+                DiskAccessSetup.openSettings(.filesAndFolders)
+            }
+            .buttonStyle(.link)
         }
         .frame(maxWidth: 520, alignment: .leading)
         .padding(36)
@@ -343,6 +466,9 @@ private struct DriveView: View {
         }
         .task { if model.result == nil && !model.running { navigate(StorageScanner.dataVolume) } }
         .onDisappear { model.stopAll() }
+        .onReceive(NotificationCenter.default.publisher(for: ScanArchive.cleanupApplied)) { notification in
+            if let change = notification.object as? ScanCleanupChange { model.refreshAfterCleanup(change) }
+        }
         .alert(model.confirmation?.title ?? "", isPresented: Binding(
             get: { model.confirmation != nil },
             set: { if !$0 { model.confirmation = nil } }
@@ -482,7 +608,13 @@ private struct DriveView: View {
                     Text(locations.first { $0.id == model.root }?.title ??
                          URL(fileURLWithPath: model.root).lastPathComponent)
                         .font(.largeTitle.weight(.semibold))
-                    breadcrumb
+                    HStack(spacing: 8) {
+                        breadcrumb
+                        if model.result != nil || model.running {
+                            Divider().frame(height: 10)
+                            scanSummary
+                        }
+                    }
                     if model.backgroundCount > 0 {
                         Text(model.backgroundCount == 1 ? "1 scan in background" : "\(model.backgroundCount) scans in background")
                             .font(.caption)
@@ -517,27 +649,90 @@ private struct DriveView: View {
         .padding(22)
     }
 
-    private func storageBar(_ space: VolumeSpace) -> some View {
-        let occupied = min(1, max(0, 1 - Double(space.available) / Double(space.capacity)))
-        let measured = model.result?.bytes ?? 0
-        let complete = model.result != nil && !model.partial
-        let target = (model.estimate ?? 0) > 0 ? (model.estimate ?? 0) : space.used
-        let progress = complete ? 1 : min(0.99, Double(measured) / Double(max(1, target)))
-        let status = complete ? "Scan finished" : (model.running ? "Scanning" : "Partial scan")
-
-        return GeometryReader { geometry in
-            ZStack(alignment: .leading) {
-                Capsule().fill(.quaternary)
-                Capsule().fill(.secondary.opacity(0.65))
-                    .frame(width: geometry.size.width * occupied)
-                Capsule().fill(Color(nsColor: .systemGreen))
-                    .frame(width: geometry.size.width * occupied * progress)
+    private var scanSummary: some View {
+        HStack(spacing: 5) {
+            ScanStatus(stage: scanStage)
+            if model.savedScanDate != nil {
+                Text("· Saved map")
+            }
+            let needsAccess = !model.running && (model.result?.protectedHomeFolders ?? 0) > 0
+            Button { model.showScanDetails.toggle() } label: {
+                Image(systemName: needsAccess ? "exclamationmark.circle" : "info.circle")
+                    .foregroundStyle(needsAccess ? Color.orange : Color.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Scan Details")
+            .accessibilityLabel("Scan Details")
+            .popover(isPresented: $model.showScanDetails, arrowEdge: .bottom) {
+                scanDetails
             }
         }
-        .frame(height: 8)
-        .accessibilityLabel("Disk usage and scan progress")
-        .accessibilityValue("\(status), \(formatBytes(measured)) measured, \(formatBytes(space.available)) available")
-        .help("\(status) · \(formatBytes(measured)) measured. Green fills the occupied portion when this scan finishes.")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+
+    private var scanDetails: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text("Scan Details").font(.headline)
+            if let saved = model.savedScanDate {
+                LabeledContent("Saved map") { Text(saved, format: .dateTime.month().day().hour().minute()) }
+            }
+            if model.running {
+                CurrentScanMeasurement(progress: model.progress)
+            }
+            if let result = model.result {
+                LabeledContent("Measured file allocations", value: formatBytes(result.bytes))
+                LabeledContent("Entries scanned", value: result.visited.formatted())
+                if result.unreadable > 0 {
+                    LabeledContent("Unreadable entries", value: result.unreadable.formatted())
+                }
+                if result.mountPoints > 0 {
+                    LabeledContent("Mount points skipped", value: result.mountPoints.formatted())
+                }
+                if result.cloudPlaceholders > 0 {
+                    LabeledContent("Cloud placeholders", value: result.cloudPlaceholders.formatted())
+                }
+                if let drive = driveMapSpace(measured: result.bytes) {
+                    Divider()
+                    LabeledContent("Free space", value: formatBytes(drive.free))
+                    if drive.unscanned > 0 {
+                        LabeledContent(scanStage.isComplete || model.savedScanDate != nil
+                                       ? "Accounting difference" : "Unscanned space", value: formatBytes(drive.unscanned))
+                    }
+                    if drive.measuredScale < 1 {
+                        Text("Measured tiles are scaled to fit reported occupancy.")
+                            .foregroundStyle(.secondary)
+                    } else if drive.unscanned > 0 {
+                        Text("Reported occupancy minus measured file allocations. Other volumes, filesystem overhead, and shared blocks can affect the comparison.")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if model.tab == "Map" {
+                    let emptyCount = items.lazy.filter { $0.bytes == 0 }.count
+                    if emptyCount > 0 {
+                        Button("Show \(emptyCount.formatted()) entries without measured space in List") {
+                            model.tab = "Folders"
+                            model.showScanDetails = false
+                        }
+                        .buttonStyle(.link)
+                    }
+                }
+                if !model.running, result.protectedHomeFolders > 0 {
+                    Button("Review access to protected folders") {
+                        DiskAccessSetup.openSettings(.filesAndFolders)
+                    }
+                    .buttonStyle(.link)
+                }
+            }
+        }
+        .font(.callout)
+        .padding(16)
+        .frame(width: 340)
+    }
+
+    private func storageBar(_ space: VolumeSpace) -> some View {
+        ScanCapacityBar(progress: model.progress, space: space, estimate: model.estimate,
+                        complete: model.result != nil && !model.partial && !model.running, running: model.running)
     }
 
     private var breadcrumbs: [ScanLocation] {
@@ -609,6 +804,10 @@ private struct DriveView: View {
                     .labelsHidden()
                     .frame(width: 250)
                     Spacer()
+                    if model.tab == "Folders", model.groupedItems != nil {
+                        Text("Grouped items").font(.callout).foregroundStyle(.secondary)
+                        Button("Show All") { model.groupedItems = nil }
+                    }
                     TextField("Filter results", text: $model.search)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 190)
@@ -618,27 +817,15 @@ private struct DriveView: View {
                 if model.tab == "Map" {
                     StorageTreemap(items: items, drive: driveMapSpace(measured: result.bytes),
                                    capacity: model.space?.capacity, measured: result.bytes, selection: model.selection,
-                                   select: { model.selection = $0.id }, open: open, reveal: reveal,
+                                   select: { model.selection = $0.id }, open: open, reveal: reveal, getInfo: getInfo,
                                    trash: { model.confirmation = .trash($0) },
-                                   showList: { model.tab = "Folders" }, moving: model.moving, scanStage: scanStage)
+                                   showList: { model.tab = "Folders"; model.groupedItems = nil },
+                                   openGroup: openGroup, moving: model.moving, scanStage: scanStage,
+                                   usesSavedSnapshot: model.savedScanDate != nil)
                 } else {
                     itemTable
                 }
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 7) {
-                        ScanStatus(stage: scanStage).fontWeight(.semibold)
-                        Text("\(formatBytes(result.bytes)) measured · \(result.visited.formatted()) entries · \(result.unreadable.formatted()) unreadable · \(result.mountPoints.formatted()) mount points skipped")
-                            .fontWeight(.medium)
-                    }
-                    if result.cloudPlaceholders > 0 {
-                        Text("\(result.cloudPlaceholders.formatted()) cloud placeholders · Local disk usage only")
-                    }
-                    Text("File sizes are estimates. Shared APFS blocks and inaccessible files can affect the totals.")
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 22)
-                .padding(.vertical, 10)
+
             }
         } else {
             VStack(spacing: 8) {
@@ -651,7 +838,7 @@ private struct DriveView: View {
     }
 
     private var scanStage: ScanStage {
-        if model.running { return .scanning(lastUpdate: model.lastScanUpdate) }
+        if model.running { return .scanning(model.progress) }
         return model.partial || model.result == nil ? .partial : .complete
     }
 
@@ -674,14 +861,8 @@ private struct DriveView: View {
         }
         .contextMenu(forSelectionType: String.self) { ids in
             if let item = items.first(where: { ids.contains($0.id) }) {
-                if item.isDirectory {
-                    Button("Scan Folder") { navigate(item.path) }
-                }
-                Button("Reveal in Finder") { reveal(item) }
-                if Cleanup.eligible(item) {
-                    Button("Move to Trash…", role: .destructive) { model.confirmation = .trash(item) }
-                        .disabled(model.moving)
-                }
+                StorageItemMenu(item: item, moving: model.moving, open: open, reveal: reveal,
+                                getInfo: getInfo, trash: { model.confirmation = .trash($0) })
             }
         } primaryAction: { ids in
             if let item = items.first(where: { ids.contains($0.id) }) {
@@ -702,9 +883,6 @@ private struct DriveView: View {
                 Text([selected.name, formatBytes(selected.bytes), storageShare(selected.bytes, of: model.space?.capacity)]
                     .compactMap { $0 }.joined(separator: " · "))
                     .font(.callout).lineLimit(1).truncationMode(.middle)
-            } else {
-                Text(model.tab == "Map" ? "Double-click a folder to open it." : "Select an item to review it.")
-                    .font(.callout).foregroundStyle(.secondary)
             }
             Spacer()
             if let item = model.lastTrashed {
@@ -728,8 +906,17 @@ private struct DriveView: View {
         guard !model.moving else { return }
         model.selection = nil
         model.search = ""
+        model.groupedItems = nil
         model.tab = "Map"
         model.scan(path, reuse: reuse, reviewFromHere: reviewFromHere)
+    }
+
+    private func openGroup(_ group: TreemapGroup) {
+        guard !model.moving else { return }
+        if let folder = group.folder, folder != model.root { navigate(folder) }
+        model.selection = nil
+        model.groupedItems = group
+        model.tab = "Folders"
     }
 
     private func open(_ item: StorageItem) {
@@ -740,6 +927,20 @@ private struct DriveView: View {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: Cleanup.userPath(item.path))])
     }
 
+    private func getInfo(_ item: StorageItem) {
+        let url = URL(fileURLWithPath: Cleanup.userPath(item.path))
+        do {
+            try FinderInfo.show(url)
+        } catch {
+            if (error as NSError).code == Int(errAEEventNotPermitted) {
+                reveal(item)
+                model.message = "Press ⌘I in Finder, or allow TileSift to control Finder in Privacy & Security → Automation."
+            } else {
+                model.message = error.localizedDescription
+            }
+        }
+    }
+
     private func chooseFolder() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -747,5 +948,63 @@ private struct DriveView: View {
         panel.showsHiddenFiles = true
         panel.prompt = "Scan"
         if panel.runModal() == .OK, let url = panel.url { navigate(url.resolvingSymlinksInPath().path, reviewFromHere: true) }
+    }
+}
+
+
+private struct CurrentScanMeasurement: View {
+    @ObservedObject var progress: ScanProgress
+
+    var body: some View {
+        LabeledContent("Current scan", value: formatBytes(progress.reading.bytes))
+    }
+}
+
+private struct ScanCapacityBar: View {
+    @ObservedObject var progress: ScanProgress
+    let space: VolumeSpace
+    let estimate: Int64?
+    let complete: Bool
+    let running: Bool
+
+    var body: some View {
+        let occupied = min(1, max(0, 1 - Double(space.available) / Double(space.capacity)))
+        let measured = progress.reading.bytes
+        let expected = estimate ?? 0
+        let target = expected > 0 ? expected : space.used
+        let fraction = complete ? 1 : min(0.99, Double(measured) / Double(max(1, target)))
+        let status = complete ? "Scan finished" : (running ? "Scanning" : "Partial scan")
+        return GeometryReader { geometry in
+            ZStack(alignment: .leading) {
+                Capsule().fill(.quaternary)
+                Capsule().fill(.secondary.opacity(0.65))
+                    .frame(width: geometry.size.width * occupied)
+                Capsule().fill(Color(nsColor: .systemGreen))
+                    .frame(width: geometry.size.width * occupied * fraction)
+            }
+        }
+        .frame(height: 8)
+        .accessibilityLabel("Disk usage and scan progress")
+        .accessibilityValue("\(status), \(formatBytes(measured)) measured, \(formatBytes(space.available)) available")
+        .help("\(status) · \(formatBytes(measured)) measured. Green fills the occupied portion when this scan finishes.")
+    }
+}
+
+
+struct StorageItemMenu: View {
+    let item: StorageItem
+    let moving: Bool
+    let open: (StorageItem) -> Void
+    let reveal: (StorageItem) -> Void
+    let getInfo: (StorageItem) -> Void
+    let trash: (StorageItem) -> Void
+
+    var body: some View {
+        if item.isDirectory { Button("Open Folder") { open(item) }.disabled(moving) }
+        Button("Get Info") { getInfo(item) }
+        Button("Reveal in Finder") { reveal(item) }
+        Divider()
+        Button("Move to Trash…", role: .destructive) { trash(item) }
+            .disabled(moving || !Cleanup.eligible(item))
     }
 }

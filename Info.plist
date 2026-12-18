@@ -5,7 +5,7 @@
     <key>CFBundleExecutable</key>
     <string>TileSift</string>
     <key>CFBundleIdentifier</key>
-    <string>local.drivecleaner.app</string>
+    <string>local.tilesift.app</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleName</key>
@@ -15,9 +15,11 @@
     <key>CFBundleShortVersionString</key>
     <string>1.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>TileSift uses Finder automation to open Get Info for an item you select.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

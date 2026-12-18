@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-struct FileIdentity: Equatable {
+struct FileIdentity: Equatable, Codable, Sendable {
     let device: dev_t
     let inode: ino_t
     let kind: mode_t
@@ -19,7 +19,7 @@ struct FileIdentity: Equatable {
     }
 }
 
-struct StorageItem: Identifiable {
+struct StorageItem: Identifiable, Codable, Sendable {
     let path: String
     let bytes: Int64
     let identity: FileIdentity?
@@ -40,7 +40,7 @@ struct StorageItem: Identifiable {
     var isDirectory: Bool { identity?.kind == mode_t(S_IFDIR) }
 }
 
-struct ScanResult {
+struct ScanResult: Codable, Sendable {
     var folders: [StorageItem] = []
     var largest: [StorageItem] = []
     var review: [ReviewFolder] = []
@@ -49,13 +49,15 @@ struct ScanResult {
     var unreadable = 0
     var mountPoints = 0
     var cloudPlaceholders = 0
+    var protectedHomeFolders = 0
 }
 
 enum StorageScanner {
     static let dataVolume = "/System/Volumes/Data"
     static let home = FileManager.default.homeDirectoryForCurrentUser.path
 
-    static func scan(_ root: String, progress: ((ScanResult) -> Void)? = nil) throws -> ScanResult {
+    static func scan(_ root: String, progress: ((ScanResult) -> Void)? = nil,
+                     summaryProgress: ((Int64, Int) -> Void)? = nil) throws -> ScanResult {
         // Directory enumeration can trigger File Provider downloads. Keep
         // this synchronous walk on a thread that only measures local storage.
         let policyType = IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES
@@ -98,8 +100,9 @@ enum StorageScanner {
         while true {
             if iterations.isMultiple(of: 256) {
                 try Task.checkCancellation()
-                if let progress, result.visited > 1, clock.now >= nextUpdate {
-                    progress(snapshot())
+                if result.visited > 1, clock.now >= nextUpdate {
+                    if let progress { progress(snapshot()) }
+                    summaryProgress?(result.bytes, result.visited)
                     nextUpdate = clock.now + .milliseconds(650)
                 }
             }
@@ -136,6 +139,12 @@ enum StorageScanner {
                     throw POSIXError(POSIXErrorCode(rawValue: entry.fts_errno) ?? .EACCES)
                 } else {
                     result.unreadable += 1
+                    if entry.fts_errno == EACCES || entry.fts_errno == EPERM {
+                        let path = entryPath()
+                        if path.hasPrefix(home + "/") || path.hasPrefix(dataVolume + home + "/") {
+                            result.protectedHomeFolders += 1
+                        }
+                    }
                 }
                 continue
             }

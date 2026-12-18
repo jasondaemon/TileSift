@@ -101,6 +101,11 @@ enum TreemapLayout {
     }
 }
 
+struct TreemapGroup {
+    let folder: String?
+    let displayedPaths: Set<String>
+}
+
 private struct MapTile: Identifiable {
     let item: StorageItem?
     let title: String
@@ -109,6 +114,7 @@ private struct MapTile: Identifiable {
     let color: Color
     let detail: String?
     let isCapacityDifference: Bool
+    var group: TreemapGroup?
     var id: String { isCapacityDifference ? "capacity-difference" : (item?.id ?? title) }
 
     init(_ item: StorageItem, scale: Double = 1) {
@@ -131,6 +137,26 @@ private struct MapTile: Identifiable {
         self.isCapacityDifference = isCapacityDifference
     }
 
+    static let headerHeight: CGFloat = 38
+
+    func subdivisions(in size: CGSize) -> [(MapTile, CGRect)] {
+        guard size.width >= 124, size.height >= 91, let item, !item.children.isEmpty else { return [] }
+        let area = CGSize(width: size.width - 8, height: size.height - Self.headerHeight - 4)
+        let frames = Self.readableFrames(items: item.children.map { MapTile($0) }, total: item.bytes,
+                                         groupTitle: "Other in this folder", groupColor: color.opacity(0.55), folder: item.path,
+                                         in: area)
+        return frames.contains { $0.0.item != nil } ? frames : []
+    }
+
+    static func tile(at point: CGPoint, in frames: [(Self, CGRect)]) -> Self? {
+        guard let (tile, frame) = frames.first(where: { $0.1.insetBy(dx: 1, dy: 1).contains(point) }) else {
+            return nil
+        }
+        let bounds = frame.insetBy(dx: 1, dy: 1)
+        let childPoint = CGPoint(x: point.x - bounds.minX - 4, y: point.y - bounds.minY - headerHeight)
+        return Self.tile(at: childPoint, in: tile.subdivisions(in: bounds.size)) ?? tile
+    }
+
     static func frames(_ tiles: [Self], in size: CGSize) -> [(Self, CGRect)] {
         let tiles = tiles.filter { $0.weight > 0 }.sorted {
             $0.weight == $1.weight ? $0.id < $1.id : $0.weight > $1.weight
@@ -140,7 +166,7 @@ private struct MapTile: Identifiable {
 
     static func readableFrames(items: [Self], fixed: [Self] = [], total: Int64,
                                scale: Double = 1, groupTitle: String, groupColor: Color,
-                               in size: CGSize) -> [(Self, CGRect)] {
+                               folder: String? = nil, in size: CGSize) -> [(Self, CGRect)] {
         let weight = Double(total) * scale + fixed.reduce(0) { $0 + $1.weight }
         guard weight > 0 else { return [] }
         let minimumWidth: CGFloat = 60
@@ -159,8 +185,16 @@ private struct MapTile: Identifiable {
                 return tile.id
             })
             if tiny.isEmpty {
-                return layout.filter { tile, rect in
-                    fixedIDs.contains(tile.id) || (rect.width >= minimumWidth && rect.height >= minimumHeight)
+                let displayedPaths = Set(visible.map(\.id))
+                return layout.compactMap { tile, rect in
+                    guard fixedIDs.contains(tile.id) || (rect.width >= minimumWidth && rect.height >= minimumHeight) else {
+                        return nil
+                    }
+                    var tile = tile
+                    if tile.item == nil, tile.id == group.id {
+                        tile.group = TreemapGroup(folder: folder, displayedPaths: displayedPaths)
+                    }
+                    return (tile, rect)
                 }
             }
             visible.removeAll { tiny.contains($0.id) }
@@ -184,8 +218,22 @@ struct DriveMapSpace {
     }
 }
 
+@MainActor
+final class ScanProgress: ObservableObject {
+    struct Reading {
+        let bytes: Int64
+        let date: Date
+    }
+
+    @Published private(set) var reading = Reading(bytes: 0, date: Date())
+
+    func update(_ bytes: Int64, at date: Date = Date()) {
+        reading = Reading(bytes: bytes, date: date)
+    }
+}
+
 enum ScanStage {
-    case scanning(lastUpdate: Date)
+    case scanning(ScanProgress)
     case partial
     case complete
 
@@ -203,9 +251,9 @@ struct ScanStatus: View {
 
     var body: some View {
         switch stage {
-        case .scanning(let lastUpdate):
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                if context.date.timeIntervalSince(lastUpdate) >= 8 {
+        case .scanning(let progress):
+            ActiveScanStatus(progress: progress) { waiting in
+                if waiting {
                     label("Waiting for the filesystem", icon: "clock")
                 } else {
                     label("Scanning", icon: "arrow.clockwise", animated: true)
@@ -238,6 +286,17 @@ struct ScanStatus: View {
     }
 }
 
+private struct ActiveScanStatus<Content: View>: View {
+    @ObservedObject var progress: ScanProgress
+    @ViewBuilder let content: (Bool) -> Content
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            content(context.date.timeIntervalSince(progress.reading.date) >= 8)
+        }
+    }
+}
+
 struct StorageTreemap: View {
     let items: [StorageItem]
     let drive: DriveMapSpace?
@@ -247,10 +306,15 @@ struct StorageTreemap: View {
     let select: (StorageItem) -> Void
     let open: (StorageItem) -> Void
     let reveal: (StorageItem) -> Void
+    let getInfo: (StorageItem) -> Void
     let trash: (StorageItem) -> Void
     let showList: () -> Void
+    let openGroup: (TreemapGroup) -> Void
     let moving: Bool
     let scanStage: ScanStage
+    var usesSavedSnapshot = false
+
+    private var reportsCompletedSnapshot: Bool { scanStage.isComplete || usesSavedSnapshot }
 
     private var capacityTiles: [MapTile] {
         guard let drive else { return [] }
@@ -258,7 +322,7 @@ struct StorageTreemap: View {
             MapTile("Free space", bytes: drive.free,
                     color: Color(red: 0.16, green: 0.45, blue: 0.26),
                     detail: "Available storage"),
-            MapTile(scanStage.isComplete ? "Accounting difference" : "Unscanned space", bytes: drive.unscanned,
+            MapTile(reportsCompletedSnapshot ? "Accounting difference" : "Unscanned space", bytes: drive.unscanned,
                     color: Color(red: 0.38, green: 0.37, blue: 0.41),
                     detail: capacityDifferenceDetail(drive), isCapacityDifference: true)
         ]
@@ -267,7 +331,7 @@ struct StorageTreemap: View {
     private func capacityDifferenceDetail(_ drive: DriveMapSpace) -> String {
         let occupied = formatBytes(drive.capacity - drive.free)
         let scanned = formatBytes(measured)
-        if scanStage.isComplete {
+        if reportsCompletedSnapshot {
             return "\(occupied) reported occupied minus \(scanned) in measured file allocations. The totals reflect different scopes and accounting for shared blocks, unreadable files, other volumes, and filesystem overhead."
         }
         return "\(occupied) reported occupied minus \(scanned) measured so far. This amount also reflects storage outside the scan’s scope."
@@ -281,7 +345,7 @@ struct StorageTreemap: View {
         let summary = capacityTiles
         let tiles = visible.map { MapTile($0, scale: scale) }
         let actions = TileActions(selection: selection, capacity: capacity, moving: moving, select: select,
-                                  open: open, reveal: reveal, trash: trash, showList: showList)
+                                  open: open, reveal: reveal, getInfo: getInfo, trash: trash, openGroup: openGroup)
 
         VStack(alignment: .leading, spacing: 8) {
             if total > 0 || summary.contains(where: { $0.weight > 0 }) {
@@ -312,6 +376,18 @@ struct StorageTreemap: View {
                             }
                         }
                     }
+                    .overlay {
+                        TreemapMouseInput { location, doubleClick in
+                            guard !moving, let tile = MapTile.tile(at: location, in: frames) else { return nil }
+                            if let item = tile.item {
+                                return doubleClick ? { open(item) } : { select(item) }
+                            }
+                            if doubleClick, let group = tile.group { return { openGroup(group) } }
+                            return nil
+                        }
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    }
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .accessibilityElement(children: .contain)
                     .accessibilityLabel("Storage treemap")
@@ -324,33 +400,19 @@ struct StorageTreemap: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            if !summary.isEmpty {
-                HStack(spacing: 16) {
-                    ForEach(summary) { tile in
-                        legend("\(tile.title) · \(formatBytes(tile.bytes))", color: tile.color)
-                            .help(tile.detail ?? "")
-                    }
-                    if scale < 1 {
-                        Text("Measured tiles scaled to fit occupied space.")
-                            .help("Measured file allocations exceed the occupied space reported by macOS.")
-                    } else if scanStage.isComplete, let drive, drive.unscanned > 0 {
-                        Text("Reported occupancy minus measured file allocations.")
-                    }
+            HStack(spacing: 10) {
+                ForEach(summary) { tile in
+                    legend(tile.title, color: tile.color)
+                        .help(tile.detail ?? "")
                 }
-            }
-            HStack(spacing: 12) {
+                if !summary.isEmpty { Divider().frame(height: 10) }
                 ForEach(StorageKind.allCases, id: \.self) { kind in
                     legend(kind.rawValue, color: kind.color)
                 }
                 Spacer(minLength: 0)
-                let emptyCount = items.count - positive.count
-                if emptyCount > 0 {
-                    Button("\(emptyCount.formatted()) without measured space", action: showList)
-                        .buttonStyle(.link)
-                        .lineLimit(1)
-                        .help("Show all entries in the list")
-                }
             }
+            .lineLimit(1)
+            .padding(.bottom, 9)
         }
         .font(.caption)
         .foregroundStyle(.secondary)
@@ -366,6 +428,73 @@ struct StorageTreemap: View {
     }
 }
 
+// A single AppKit mouse surface uses the same rectangles as the renderer.
+// It observes only clicks in its window and leaves right-click menus to SwiftUI.
+private struct TreemapMouseInput: NSViewRepresentable {
+    let action: (CGPoint, Bool) -> (() -> Void)?
+
+    func makeNSView(context: Context) -> ClickSurface { ClickSurface() }
+
+    func updateNSView(_ view: ClickSurface, context: Context) {
+        view.action = action
+    }
+
+    static func dismantleNSView(_ view: ClickSurface, coordinator: ()) {
+        view.stopMonitoring()
+    }
+
+    final class ClickSurface: NSView {
+        var action: ((CGPoint, Bool) -> (() -> Void)?)?
+        private var monitor: Any?
+        private var mouseDown: CGPoint?
+        private var openingAction: (() -> Void)?
+
+        override var isFlipped: Bool { true }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stopMonitoring()
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
+                self?.handle(event)
+                return event
+            }
+        }
+
+        func stopMonitoring() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+            openingAction = nil
+            mouseDown = nil
+        }
+
+        private func handle(_ event: NSEvent) {
+            guard let window, event.window === window, window.attachedSheet == nil else { return }
+            let point = convert(event.locationInWindow, from: nil)
+            if event.type == .leftMouseDown {
+                mouseDown = bounds.contains(point) ? point : nil
+                if event.clickCount != 2 || mouseDown == nil { openingAction = nil }
+                return
+            }
+
+            defer { mouseDown = nil }
+            guard let mouseDown, bounds.contains(point),
+                  abs(point.x - mouseDown.x) < 5, abs(point.y - mouseDown.y) < 5 else { return }
+            if event.clickCount == 1 {
+                // Keep the first tile as the double-click target even if the
+                // scan changes the layout between the two mouse events.
+                openingAction = action?(point, true)
+                if let select = action?(point, false) { DispatchQueue.main.async(execute: select) }
+            } else if event.clickCount == 2 {
+                if let open = openingAction ?? action?(point, true) { DispatchQueue.main.async(execute: open) }
+                openingAction = nil
+            }
+        }
+    }
+}
+
 private struct TileActions {
     let selection: String?
     let capacity: Int64?
@@ -373,8 +502,9 @@ private struct TileActions {
     let select: (StorageItem) -> Void
     let open: (StorageItem) -> Void
     let reveal: (StorageItem) -> Void
+    let getInfo: (StorageItem) -> Void
     let trash: (StorageItem) -> Void
-    let showList: () -> Void
+    let openGroup: (TreemapGroup) -> Void
 }
 
 private struct TreemapTile: View {
@@ -383,21 +513,12 @@ private struct TreemapTile: View {
     let depth: Int
     let actions: TileActions
 
-    private let headerHeight: CGFloat = 38
     private var selected: Bool { tile.item != nil && tile.id == actions.selection }
 
-    private var subdivisions: [(MapTile, CGRect)] {
-        guard size.width >= 124, size.height >= 91, let item = tile.item,
-              !item.children.isEmpty else { return [] }
-        let area = CGSize(width: size.width - 8, height: size.height - headerHeight - 4)
-        let frames = MapTile.readableFrames(items: item.children.map { MapTile($0) }, total: item.bytes,
-                                            groupTitle: "Other in this folder", groupColor: tile.color.opacity(0.55),
-                                            in: area)
-        return frames.contains { $0.0.item != nil } ? frames : []
-    }
 
     var body: some View {
-        let children = subdivisions
+        let headerHeight = MapTile.headerHeight
+        let children = tile.subdivisions(in: size)
         let shape = RoundedRectangle(cornerRadius: 4)
         let isContainer = !children.isEmpty
         let outlineOpacity = isContainer ? 0.42 : (depth == 1 ? 0.22 : 0.34)
@@ -432,7 +553,7 @@ private struct TreemapTile: View {
         let summary = storageShare(tile.bytes, of: actions.capacity).map {
             "\(formatBytes(tile.bytes)) · \($0)"
         } ?? formatBytes(tile.bytes)
-        let clickable = tile.detail == nil && (tile.item != nil || depth == 1)
+        let clickable = tile.item != nil || tile.group != nil
         let face = ZStack(alignment: .topLeading) {
             Color.clear
             if size.width >= 46 && height >= 21 {
@@ -460,32 +581,23 @@ private struct TreemapTile: View {
 
         if clickable {
             face
-                .gesture(TapGesture(count: 2).exclusively(before: TapGesture()).onEnded { tap in
-                    guard !actions.moving else { return }
-                    if let item = tile.item {
-                        switch tap {
-                        case .first: actions.open(item)
-                        case .second: actions.select(item)
-                        }
-                    } else {
-                        actions.showList()
-                    }
-                })
                 .contextMenu {
                     if let item = tile.item {
-                        if item.isDirectory { Button("Open Folder") { actions.open(item) }.disabled(actions.moving) }
-                        Button("Reveal in Finder") { actions.reveal(item) }
-                        if Cleanup.eligible(item) {
-                            Button("Move to Trash…", role: .destructive) { actions.trash(item) }.disabled(actions.moving)
-                        }
-                    } else {
-                        Button("Show List", action: actions.showList)
+                        StorageItemMenu(item: item, moving: actions.moving, open: actions.open,
+                                        reveal: actions.reveal, getInfo: actions.getInfo, trash: actions.trash)
+                    } else if let group = tile.group {
+                        Button("Show Grouped Items") { actions.openGroup(group) }
+                            .disabled(actions.moving)
                     }
                 }
                 .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
                 .accessibilityAction {
                     guard !actions.moving else { return }
-                    if let item = tile.item { actions.open(item) } else { actions.showList() }
+                    if let item = tile.item {
+                        actions.open(item)
+                    } else if let group = tile.group {
+                        actions.openGroup(group)
+                    }
                 }
                 .accessibilityAction(named: Text("Select")) {
                     if !actions.moving, let item = tile.item { actions.select(item) }

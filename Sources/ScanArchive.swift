@@ -18,6 +18,7 @@ final class ScanArchive {
     private static let maxBytes = 24 * 1024 * 1024
     private let file: URL
     private let writer = DispatchQueue(label: "TileSift.ScanArchive")
+    var cleanupInProgress = false
     private var entries: [SavedScan]
 
     init(file: URL = ScanArchive.defaultFile) {
@@ -42,8 +43,18 @@ final class ScanArchive {
         entries.last { $0.path == path }
     }
 
+    func comparison(for path: String) -> ScanComparison? {
+        let scans = entries.filter { $0.path == path }.suffix(2)
+        guard scans.count == 2, let previous = scans.first, let current = scans.last,
+              previous.identity == current.identity else { return nil }
+        return ScanComparison(previous: previous, current: current)
+    }
+
     func preview(for path: String) -> SavedScan? {
-        let ancestors = entries.filter { $0.path != path && ScanCleanupChange.contains($0.path, path) }
+        var seen = Set<String>()
+        let ancestors = entries.reversed().filter {
+            $0.path != path && ScanCleanupChange.contains($0.path, path) && seen.insert($0.path).inserted
+        }
             .sorted { ScanCleanupChange.normalized($0.path).count > ScanCleanupChange.normalized($1.path).count }
         for entry in ancestors {
             if let preview = preview(for: path, in: entry.result, date: entry.date) { return preview }
@@ -63,7 +74,7 @@ final class ScanArchive {
                     let destination = path + String(suffix)
                     if destination == item.path { return item }
                     return StorageItem(path: destination, bytes: item.bytes, identity: item.identity,
-                                       children: item.children.map(rebase))
+                                       children: item.children.map(rebase), createdAt: item.createdAt)
                 }
                 let scoped = ScanResult(folders: item.children.map(rebase),
                                         largest: result.largest.filter { ScanCleanupChange.contains(target, $0.path) }.map(rebase),
@@ -77,7 +88,9 @@ final class ScanArchive {
     }
 
     func save(_ result: ScanResult, for path: String, identity: FileIdentity) {
+        let last = snapshot(for: path)
         entries.removeAll { $0.path == path }
+        if let last, last.identity == identity { entries.append(last) }
         entries.append(SavedScan(path: path, identity: identity, date: Date(), result: result))
         if entries.count > Self.limit {
             entries.remove(at: entries.firstIndex { $0.path != StorageScanner.dataVolume } ?? 0)
@@ -91,16 +104,24 @@ final class ScanArchive {
         persist()
     }
 
-    func apply(_ change: ScanCleanupChange) {
-        entries = entries.compactMap { entry in
-            guard change.affects(entry.path, device: entry.identity.device) else { return entry }
-            guard !change.removesRoot(entry.path) else { return nil }
+    func apply(_ changes: [ScanCleanupChange]) {
+        guard !changes.isEmpty else { return }
+        let latest = Dictionary(entries.indices.map { (entries[$0].path, $0) },
+                                uniquingKeysWith: { _, newest in newest })
+        let removedRoots = Set(entries.filter { entry in
+            changes.contains { $0.affects(entry.path, device: entry.identity.device) && $0.removesRoot(entry.path) }
+        }.map(\.path))
+        entries = entries.enumerated().compactMap { index, entry in
+            guard !removedRoots.contains(entry.path) else { return nil }
+            guard latest[entry.path] == index else { return entry }
             var updated = entry
-            updated.result.apply(change, at: entry.path)
+            for change in changes where change.affects(entry.path, device: entry.identity.device) {
+                updated.result.apply(change, at: entry.path)
+            }
             return updated
         }
         persist()
-        NotificationCenter.default.post(name: Self.cleanupApplied, object: change)
+        NotificationCenter.default.post(name: Self.cleanupApplied, object: changes)
     }
 
     func flush() {
@@ -176,7 +197,7 @@ extension ScanResult {
         if insert, let destination {
             let mappedPath = root.hasPrefix(StorageScanner.dataVolume)
                 ? StorageScanner.dataVolume + destination : destination
-            let added = StorageItem(path: mappedPath, bytes: amount, identity: change.item.identity)
+            let added = StorageItem(path: mappedPath, bytes: amount, identity: change.item.identity, createdAt: change.item.createdAt)
             folders = Self.adjust(folders, under: scope, at: destination, delta: amount, inserting: added)
             if !added.isDirectory, amount >= 1_000_000 {
                 largest.append(added)
@@ -205,7 +226,7 @@ extension ScanResult {
             guard ScanCleanupChange.contains(current, path) else { return item }
             let children = adjust(item.children, under: current, at: path, delta: delta, inserting: added)
             let bytes = max(children.reduce(0) { $0 + $1.bytes }, item.bytes + delta)
-            return StorageItem(path: item.path, bytes: bytes, identity: item.identity, children: children)
+            return StorageItem(path: item.path, bytes: bytes, identity: item.identity, children: children, createdAt: item.createdAt)
         }
         if let added, URL(fileURLWithPath: path).deletingLastPathComponent().path == folder {
             updated.append(added)

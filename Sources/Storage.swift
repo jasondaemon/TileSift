@@ -25,19 +25,34 @@ struct StorageItem: Identifiable, Codable, Sendable {
     let identity: FileIdentity?
     let children: [StorageItem]
     let nodeCount: Int
+    let createdAt: Date?
 
-    init(path: String, bytes: Int64, identity: FileIdentity?, children: [StorageItem] = []) {
+    init(path: String, bytes: Int64, identity: FileIdentity?, children: [StorageItem] = [], createdAt: Date? = nil) {
         self.path = path
         self.bytes = bytes
         self.identity = identity
         self.children = children
+        self.createdAt = createdAt
         nodeCount = 1 + children.reduce(0) { $0 + $1.nodeCount }
+    }
+
+    init(file path: String, bytes: Int64, info: stat) {
+        let birth = info.st_birthtimespec
+        let date = birth.tv_sec > 0
+            ? Date(timeIntervalSince1970: Double(birth.tv_sec) + Double(birth.tv_nsec) / 1_000_000_000)
+            : nil
+        self.init(path: path, bytes: bytes, identity: FileIdentity(info), createdAt: date)
     }
 
     var id: String { path }
     var url: URL { URL(fileURLWithPath: path) }
     var name: String { url.lastPathComponent }
     var isDirectory: Bool { identity?.kind == mode_t(S_IFDIR) }
+}
+
+struct ScanCoverage: Codable, Sendable {
+    var unreadable: [String] = []
+    var mounts: [String] = []
 }
 
 struct ScanResult: Codable, Sendable {
@@ -50,6 +65,7 @@ struct ScanResult: Codable, Sendable {
     var mountPoints = 0
     var cloudPlaceholders = 0
     var protectedHomeFolders = 0
+    var coverage: ScanCoverage?
 }
 
 enum StorageScanner {
@@ -57,7 +73,8 @@ enum StorageScanner {
     static let home = FileManager.default.homeDirectoryForCurrentUser.path
 
     static func scan(_ root: String, progress: ((ScanResult) -> Void)? = nil,
-                     summaryProgress: ((Int64, Int) -> Void)? = nil) throws -> ScanResult {
+                     summaryProgress: ((Int64, Int) -> Void)? = nil,
+                     search: FileSearchQuery? = nil, match: ((StorageItem) -> Void)? = nil) throws -> ScanResult {
         // Directory enumeration can trigger File Provider downloads. Keep
         // this synchronous walk on a thread that only measures local storage.
         let policyType = IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES
@@ -83,6 +100,7 @@ enum StorageScanner {
         defer { fts_close(tree) }
 
         var result = ScanResult()
+        result.coverage = ScanCoverage()
         var review = ReviewDiscovery(root: root, home: home, dataVolume: dataVolume)
         var hardLinks = Set<Inode>()
         var hierarchy = ScanHierarchy()
@@ -139,6 +157,9 @@ enum StorageScanner {
                     throw POSIXError(POSIXErrorCode(rawValue: entry.fts_errno) ?? .EACCES)
                 } else {
                     result.unreadable += 1
+                    if (result.coverage?.unreadable.count ?? 0) < 50 {
+                        result.coverage?.unreadable.append(entryPath())
+                    }
                     if entry.fts_errno == EACCES || entry.fts_errno == EPERM {
                         let path = entryPath()
                         if path.hasPrefix(home + "/") || path.hasPrefix(dataVolume + home + "/") {
@@ -150,7 +171,29 @@ enum StorageScanner {
             }
             guard let info = entry.fts_statp?.pointee else { continue }
             let onVolume = info.st_dev == rootIdentity.device
-            if !onVolume { result.mountPoints += 1 }
+            if !onVolume {
+                result.mountPoints += 1
+                if (result.coverage?.mounts.count ?? 0) < 50 {
+                    result.coverage?.mounts.append(entryPath())
+                }
+            }
+            if let search {
+                guard onVolume else { continue }
+                if info.st_flags & UInt32(SF_DATALESS) != 0 {
+                    result.cloudPlaceholders += 1
+                    if kind == FTS_D, fts_set(tree, pointer, FTS_SKIP) != 0 {
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                    continue
+                }
+                let bytes = max(0, info.st_blocks) * 512
+                if kind == FTS_F, bytes >= search.minimumBytes, let path = entry.fts_path,
+                   let name = strrchr(path, Int32(UInt8(ascii: "/")))?.advanced(by: 1),
+                   search.matches(String(cString: name)) {
+                    match?(StorageItem(file: entryPath(), bytes: bytes, info: info))
+                }
+                continue
+            }
             let duplicate = onVolume && info.st_mode & mode_t(S_IFMT) != mode_t(S_IFDIR)
                 && info.st_nlink > 1 && !hardLinks.insert(Inode(device: info.st_dev, inode: info.st_ino)).inserted
             let bytes = onVolume && !duplicate ? max(0, info.st_blocks) * 512 : 0
@@ -161,7 +204,9 @@ enum StorageScanner {
                     hierarchy.enter(path: entryPath(), level: level, identity: FileIdentity(info),
                                     offset: result.bytes - bytes)
                 } else if level == 1 || hierarchy.wants(bytes) {
-                    hierarchy.add(StorageItem(path: entryPath(), bytes: bytes, identity: FileIdentity(info)))
+                    let path = entryPath()
+                    hierarchy.add(kind == FTS_F ? StorageItem(file: path, bytes: bytes, info: info)
+                        : StorageItem(path: path, bytes: bytes, identity: FileIdentity(info)))
                 }
             }
             guard onVolume, !duplicate else { continue }
@@ -183,7 +228,7 @@ enum StorageScanner {
             }
             if kind == FTS_F, bytes >= 1_000_000,
                result.largest.count < 40 || bytes > (result.largest.last?.bytes ?? 0) {
-                let item = StorageItem(path: entryPath(), bytes: bytes, identity: FileIdentity(info))
+                let item = StorageItem(file: entryPath(), bytes: bytes, info: info)
                 let index = result.largest.firstIndex { $0.bytes < bytes } ?? result.largest.endIndex
                 result.largest.insert(item, at: index)
                 if result.largest.count > 40 { result.largest.removeLast() }

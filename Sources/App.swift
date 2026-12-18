@@ -87,6 +87,12 @@ private final class DriveModel: ObservableObject {
     @Published var groupedItems: TreemapGroup?
     @Published var showScanDetails = false
     @Published var selection: String?
+    @Published var tableSelection = Set<String>()
+    @Published var cleanupReview: CleanupPlan?
+    @Published var showJunkCleanup = false
+    @Published var showDeepSearch = false
+    @Published var showCleanupHistory = false
+    @Published var restoreMessage: String?
     @Published var confirmation: CleanupConfirmation?
     @Published var root = StorageScanner.dataVolume
     @Published var result: ScanResult?
@@ -126,6 +132,13 @@ private final class DriveModel: ObservableObject {
     private let archive = ScanArchive.shared
     private var refreshedPaths = Set<String>()
     private var volumeByPath: [String: VolumeSpace] = [:]
+    private var cleanupFreeSpace: VolumeSpace?
+
+    var freeSpaceChange: Int64? {
+        guard let cleanupFreeSpace, let space, cleanupFreeSpace.mountPath == space.mountPath else { return nil }
+        let change = space.available - cleanupFreeSpace.available
+        return change == 0 ? nil : change
+    }
 
     func scan(_ path: String, reuse: Bool = false, reviewFromHere: Bool = false) {
         guard !moving else { return }
@@ -141,6 +154,7 @@ private final class DriveModel: ObservableObject {
             space = nil
         }
         selection = nil
+        tableSelection = []
         message = nil
 
         if reuse, let active = activeScans.first(where: { $0.path == path }) {
@@ -160,7 +174,11 @@ private final class DriveModel: ObservableObject {
             return
         }
 
-        let baseline = saved ?? archive.preview(for: path)
+        let baseline = saved
+            ?? (!partial || savedScanDate != nil
+                ? result.flatMap { archive.preview(for: path, in: $0, date: savedScanDate ?? Date()) }
+                : nil)
+            ?? archive.preview(for: path)
         estimate = baseline?.result.bytes
         cancelScan(for: path)
         // Keep the wider review scan available as the user drills into folders.
@@ -278,40 +296,56 @@ private final class DriveModel: ObservableObject {
         activeScans.remove(at: index).task.cancel()
     }
 
-    func refreshAfterCleanup(_ change: ScanCleanupChange) {
-        // A walk already in progress may have counted the item before it
-        // moved. Discard affected walks so they cannot overwrite the update.
-        let affected = activeScans.filter { change.affects($0.path, device: $0.identity?.device) }
+    func refreshAfterCleanup(_ changes: [ScanCleanupChange]) {
+        let affected = activeScans.filter { scan in
+            changes.contains { $0.affects(scan.path, device: scan.identity?.device ?? $0.item.identity?.device) }
+        }
         for scan in affected { cancelScan(for: scan.path) }
         updateScanStatus()
-
-        if change.removesRoot(root) {
-            scan(URL(fileURLWithPath: change.oldPath).deletingLastPathComponent().path, reuse: true)
+        if let removed = changes.first(where: { $0.removesRoot(root) }) {
+            scan(URL(fileURLWithPath: removed.oldPath).deletingLastPathComponent().path, reuse: true)
             return
         }
-        if change.affects(root, device: FileIdentity.at(root)?.device) {
+        let device = FileIdentity.at(root)?.device
+        let relevant = changes.filter { $0.affects(root, device: device) }
+        if !relevant.isEmpty {
             if let saved = archive.snapshot(for: root) {
                 result = saved.result
                 if partial { savedScanDate = saved.date }
                 partial = false
                 refreshedPaths.insert(root)
             } else {
-                result?.apply(change, at: root)
+                for change in relevant { result?.apply(change, at: root) }
             }
             progress.update(result?.bytes ?? 0)
-            if let selection, ScanCleanupChange.contains(change.oldPath, selection) { self.selection = nil }
+            if let selection, relevant.contains(where: { ScanCleanupChange.contains($0.oldPath, selection) }) {
+                self.selection = nil
+            }
+            tableSelection = tableSelection.filter { path in
+                !relevant.contains { ScanCleanupChange.contains($0.oldPath, path) }
+            }
         }
         space = VolumeSpace(root)
         if let saved = archive.snapshot(for: reviewScope) {
             review = saved.result.review
-        } else if change.affects(reviewScope, device: FileIdentity.at(reviewScope)?.device) {
+        } else {
+            let reviewDevice = FileIdentity.at(reviewScope)?.device
             review.removeAll { folder in
-                ScanCleanupChange.contains(folder.path, change.oldPath)
-                    || ScanCleanupChange.contains(change.oldPath, folder.path)
-                    || change.destination.map { ScanCleanupChange.contains(folder.path, $0.path) } == true
+                changes.contains { change in
+                    change.affects(reviewScope, device: reviewDevice)
+                        && (ScanCleanupChange.contains(folder.path, change.oldPath)
+                            || ScanCleanupChange.contains(change.oldPath, folder.path)
+                            || change.destination.map { ScanCleanupChange.contains(folder.path, $0.path) } == true)
+                }
             }
         }
     }
+
+    func refreshFreeSpace() {
+        space = VolumeSpace(root)
+    }
+
+    var comparison: ScanComparison? { archive.comparison(for: root) }
 
     func stop() {
         cancelScan(for: root)
@@ -324,34 +358,79 @@ private final class DriveModel: ObservableObject {
         updateScanStatus()
     }
 
-    func trash(_ item: StorageItem) {
-        guard !moving else { return }
-        moving = true
-        Task {
-            do {
-                lastTrashed = try await Task.detached(priority: .userInitiated) { try Cleanup.trash(item) }.value
-                moving = false
-                moved = "Moved “\(item.name)” to Trash."
-                archive.apply(ScanCleanupChange(oldPath: item.path, destination: lastTrashed?.url, item: item))
-            } catch {
-                moving = false
-                message = error.localizedDescription
-            }
+    func trash(_ plan: CleanupPlan) {
+        guard !plan.items.isEmpty else { return }
+        guard !archive.cleanupInProgress else {
+            message = "A cleanup is already running in another window."
+            return
         }
-    }
-    func permanentlyDelete(_ item: TrashedItem) {
-        guard !moving else { return }
+        archive.cleanupInProgress = true
         moving = true
         message = nil
         Task {
+            let outcome = await Task.detached(priority: .utility) { plan.execute() }.value
+            moving = false
+            archive.cleanupInProgress = false
+            if !outcome.changes.isEmpty {
+                lastTrashed = outcome.last
+                moved = "Moved \(outcome.changes.count) to Trash. Empty Trash in Finder to reclaim space."
+            }
+            if outcome.failed > 0 {
+                message = "Moved \(outcome.changes.count) to Trash. \(outcome.failed) skipped. \(outcome.firstError ?? "")"
+            }
+            CleanupHistory.shared.record(outcome.history)
+            archive.apply(outcome.changes)
+            if !outcome.changes.isEmpty { cleanupFreeSpace = space }
+        }
+    }
+
+    func restore(_ item: TrashedItem) {
+        guard !archive.cleanupInProgress else {
+            restoreMessage = "A cleanup is already running."
+            return
+        }
+        archive.cleanupInProgress = true
+        moving = true
+        restoreMessage = nil
+        Task {
             do {
+                try await Task.detached(priority: .utility) { try Cleanup.restore(item) }.value
+                CleanupHistory.shared.mark(item, as: .restored)
+                if lastTrashed?.url == item.url { lastTrashed = nil }
+                restoreMessage = "Restored “\(item.original.name)”."
+                moving = false
+                archive.apply([ScanCleanupChange(oldPath: item.url.path,
+                                                  destination: URL(fileURLWithPath: Cleanup.userPath(item.original.path)),
+                                                  item: item.original)])
+            } catch {
+                restoreMessage = error.localizedDescription
+            }
+            moving = false
+            archive.cleanupInProgress = false
+        }
+    }
+
+    func permanentlyDelete(_ item: TrashedItem) {
+        guard !archive.cleanupInProgress else { return }
+        archive.cleanupInProgress = true
+        moving = true
+        message = nil
+        Task {
+            defer {
+                moving = false
+                archive.cleanupInProgress = false
+            }
+            do {
+                let before = VolumeSpace(root)
                 try await Task.detached(priority: .userInitiated) { try Cleanup.deleteFromTrash(item) }.value
                 lastTrashed = nil
+                CleanupHistory.shared.mark(item, as: .deleted)
+                moving = false
+                archive.apply([ScanCleanupChange(oldPath: item.url.path, destination: nil, item: item.original)])
                 moved = "Permanently deleted “\(item.original.name)”."
-                moving = false
-                archive.apply(ScanCleanupChange(oldPath: item.url.path, destination: nil, item: item.original))
+                cleanupFreeSpace = before
+                if let available = space?.available { moved? += " \(formatBytes(available)) available." }
             } catch {
-                moving = false
                 message = error.localizedDescription
             }
         }
@@ -467,7 +546,23 @@ private struct DriveView: View {
         .task { if model.result == nil && !model.running { navigate(StorageScanner.dataVolume) } }
         .onDisappear { model.stopAll() }
         .onReceive(NotificationCenter.default.publisher(for: ScanArchive.cleanupApplied)) { notification in
-            if let change = notification.object as? ScanCleanupChange { model.refreshAfterCleanup(change) }
+            if let change = notification.object as? [ScanCleanupChange] { model.refreshAfterCleanup(change) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshFreeSpace()
+        }
+        .sheet(item: $model.cleanupReview) { plan in
+            CleanupReviewSheet(plan: plan, execute: model.trash)
+        }
+        .sheet(isPresented: $model.showJunkCleanup) {
+            JunkCleanupSheet(execute: model.trash)
+        }
+        .sheet(isPresented: $model.showDeepSearch) {
+            DeepSearchSheet(root: model.root) { navigate($0) }
+        }
+        .sheet(isPresented: $model.showCleanupHistory) {
+            CleanupHistorySheet(history: .shared, moving: model.moving,
+                                message: model.restoreMessage, restore: model.restore)
         }
         .alert(model.confirmation?.title ?? "", isPresented: Binding(
             get: { model.confirmation != nil },
@@ -476,7 +571,7 @@ private struct DriveView: View {
             Button("Cancel", role: .cancel) {}
             switch confirmation {
             case .trash(let item):
-                Button("Move to Trash", role: .destructive) { model.trash(item) }
+                Button("Move to Trash", role: .destructive) { model.trash(CleanupPlan([item])) }
             case .delete(let item):
                 Button("Delete Permanently", role: .destructive) { model.permanentlyDelete(item) }
             }
@@ -538,6 +633,13 @@ private struct DriveView: View {
             }
             .frame(maxHeight: .infinity, alignment: .topLeading)
             VStack(alignment: .leading, spacing: 11) {
+                Button("Clean Up Junk…", systemImage: "sparkles") {
+                    model.showJunkCleanup = true
+                }
+                Button("Cleanup History…", systemImage: "clock.arrow.circlepath") {
+                    model.restoreMessage = nil
+                    model.showCleanupHistory = true
+                }
                 Button("Full Disk Access", systemImage: "lock.shield") {
                     DiskAccessSetup.openSettings()
                 }
@@ -685,16 +787,26 @@ private struct DriveView: View {
                 LabeledContent("Entries scanned", value: result.visited.formatted())
                 if result.unreadable > 0 {
                     LabeledContent("Unreadable entries", value: result.unreadable.formatted())
+                    coveragePaths(result.coverage?.unreadable, total: result.unreadable, title: "Show unreadable paths")
                 }
                 if result.mountPoints > 0 {
                     LabeledContent("Mount points skipped", value: result.mountPoints.formatted())
+                    coveragePaths(result.coverage?.mounts, total: result.mountPoints, title: "Show mount paths")
                 }
                 if result.cloudPlaceholders > 0 {
                     LabeledContent("Cloud placeholders", value: result.cloudPlaceholders.formatted())
                 }
                 if let drive = driveMapSpace(measured: result.bytes) {
+                    Button("Refresh Free Space") { model.refreshFreeSpace() }
+                        .buttonStyle(.link)
                     Divider()
                     LabeledContent("Free space", value: formatBytes(drive.free))
+                    if let change = model.freeSpaceChange {
+                        LabeledContent("Free-space change since cleanup",
+                                       value: (change > 0 ? "+" : "−") + formatBytes(abs(change)))
+                            .help("Change reported by macOS for this volume, including other disk activity.")
+                    }
+                    LabeledContent("Reported occupied space", value: formatBytes(drive.capacity - drive.free))
                     if drive.unscanned > 0 {
                         LabeledContent(scanStage.isComplete || model.savedScanDate != nil
                                        ? "Accounting difference" : "Unscanned space", value: formatBytes(drive.unscanned))
@@ -728,6 +840,28 @@ private struct DriveView: View {
         .font(.callout)
         .padding(16)
         .frame(width: 340)
+    }
+
+    @ViewBuilder
+    private func coveragePaths(_ paths: [String]?, total: Int, title: String) -> some View {
+        if let paths, !paths.isEmpty {
+            DisclosureGroup(title) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(paths.indices, id: \.self) { index in
+                            Text(paths[index]).textSelection(.enabled)
+                        }
+                        if total > paths.count {
+                            Text("Showing the first \(paths.count) of \(total.formatted()).")
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(height: min(105, CGFloat(paths.count) * 24))
+            }
+        } else if paths == nil {
+            Text("Rescan to record individual paths.").foregroundStyle(.secondary)
+        }
     }
 
     private func storageBar(_ space: VolumeSpace) -> some View {
@@ -799,18 +933,27 @@ private struct DriveView: View {
                         Text("Map").tag("Map")
                         Text("List").tag("Folders")
                         Text("Largest Files").tag("Largest")
+                        Text("What Grew").tag("Growth")
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    .frame(width: 250)
-                    Spacer()
+                    .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 0)
                     if model.tab == "Folders", model.groupedItems != nil {
-                        Text("Grouped items").font(.callout).foregroundStyle(.secondary)
                         Button("Show All") { model.groupedItems = nil }
+                            .help("Show all items in this folder")
+                            .fixedSize()
                     }
-                    TextField("Filter results", text: $model.search)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 190)
+                    Button("Search This Folder", systemImage: "magnifyingglass") {
+                        model.showDeepSearch = true
+                    }
+                    .labelStyle(.iconOnly)
+                    .help("Search this folder and its subfolders")
+                    if model.tab != "Growth" {
+                        TextField("Filter results", text: $model.search)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(minWidth: 80, idealWidth: 190, maxWidth: 190)
+                    }
                 }
                 .padding(.horizontal, 22)
                 .padding(.vertical, 12)
@@ -822,6 +965,11 @@ private struct DriveView: View {
                                    showList: { model.tab = "Folders"; model.groupedItems = nil },
                                    openGroup: openGroup, moving: model.moving, scanStage: scanStage,
                                    usesSavedSnapshot: model.savedScanDate != nil)
+                } else if model.tab == "Growth" {
+                    GrowthView(comparison: model.comparison) { item in
+                        if item.isDirectory { navigate(item.path) }
+                        else { navigate(item.url.deletingLastPathComponent().path) }
+                    }
                 } else {
                     itemTable
                 }
@@ -842,8 +990,12 @@ private struct DriveView: View {
         return model.partial || model.result == nil ? .partial : .complete
     }
 
+    private var tableSelectedItems: [StorageItem] {
+        items.filter { model.tableSelection.contains($0.id) }
+    }
+
     private var itemTable: some View {
-        Table(items, selection: $model.selection) {
+        Table(items, selection: $model.tableSelection) {
             TableColumn("Name") { item in
                 Label(item.name, systemImage: item.isDirectory ? "folder.fill" : "doc")
                     .foregroundStyle(.primary)
@@ -860,12 +1012,17 @@ private struct DriveView: View {
             }
         }
         .contextMenu(forSelectionType: String.self) { ids in
-            if let item = items.first(where: { ids.contains($0.id) }) {
+            if ids.count > 1 {
+                Button("Review Selected for Cleanup…") {
+                    model.cleanupReview = CleanupPlan(items.filter { ids.contains($0.id) })
+                }
+                .disabled(model.moving || !items.contains { ids.contains($0.id) && Cleanup.eligible($0) })
+            } else if let item = items.first(where: { ids.contains($0.id) }) {
                 StorageItemMenu(item: item, moving: model.moving, open: open, reveal: reveal,
                                 getInfo: getInfo, trash: { model.confirmation = .trash($0) })
             }
         } primaryAction: { ids in
-            if let item = items.first(where: { ids.contains($0.id) }) {
+            if ids.count == 1, let item = items.first(where: { ids.contains($0.id) }) {
                 open(item)
             }
         }
@@ -889,7 +1046,10 @@ private struct DriveView: View {
                 Button("Delete Last Trashed Item…") { model.confirmation = .delete(item) }
                     .disabled(model.moving)
             }
-            if let selected {
+            if (model.tab == "Folders" || model.tab == "Largest"), !model.tableSelection.isEmpty {
+                Button("Review Selected for Cleanup…") { model.cleanupReview = CleanupPlan(tableSelectedItems) }
+                    .disabled(model.moving || !tableSelectedItems.contains(where: Cleanup.eligible))
+            } else if model.tab == "Map", let selected {
                 if selected.isDirectory {
                     Button("Scan Folder") { navigate(selected.path) }
                 }
@@ -905,6 +1065,7 @@ private struct DriveView: View {
     private func navigate(_ path: String, reuse: Bool = true, reviewFromHere: Bool = false) {
         guard !model.moving else { return }
         model.selection = nil
+        model.tableSelection = []
         model.search = ""
         model.groupedItems = nil
         model.tab = "Map"
@@ -915,6 +1076,7 @@ private struct DriveView: View {
         guard !model.moving else { return }
         if let folder = group.folder, folder != model.root { navigate(folder) }
         model.selection = nil
+        model.tableSelection = []
         model.groupedItems = group
         model.tab = "Folders"
     }
